@@ -3,12 +3,8 @@ package eu.kanade.tachiyomi.extension.all.smblibrary
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Holds at most one open session, shared by concurrent callers that ask for the same key.
- *
- * Callers use the session only while they hold a [Lease]. The session is retired when the key changes,
- * when a caller reports it broken, when it stops being usable, or after it sat unused for longer than
- * [idleLimitNanos]. A retired session is closed when its last lease is released, so one request never
- * closes a session another request is still reading from.
+ * One session shared by callers with the same key. A session retired (key change, broken, unusable,
+ * idle past [idleLimitNanos], checked on the next acquire) is closed only after its last [Lease] is released.
  */
 internal class SessionSlot<K : Any, S : Any>(
     private val open: (K) -> S,

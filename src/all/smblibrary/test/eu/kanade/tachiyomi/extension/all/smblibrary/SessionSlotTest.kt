@@ -185,6 +185,7 @@ class SessionSlotTest {
         assertTrue(repository.breaksSession(SMBRuntimeException(TransportException(TimeoutException()))))
         assertTrue(repository.breaksSession(apiError(NtStatus.STATUS_NETWORK_SESSION_EXPIRED)))
         assertTrue(repository.breaksSession(apiError(NtStatus.STATUS_USER_SESSION_DELETED)))
+        assertTrue(repository.breaksSession(apiError(NtStatus.STATUS_NETWORK_NAME_DELETED)))
         assertFalse(repository.breaksSession(apiError(NtStatus.STATUS_OBJECT_NAME_NOT_FOUND)))
         assertFalse(repository.breaksSession(apiError(NtStatus.STATUS_ACCESS_DENIED)))
         assertFalse(repository.breaksSession(SmbLibraryException.PathMissing("x", apiError(NtStatus.STATUS_OBJECT_PATH_NOT_FOUND))))

@@ -98,7 +98,10 @@ class SmbRepository {
         }
     }
 
-    /** Runs [block] on the shared session; retries once on a fresh session when a reused one turns out to be dead. */
+    /**
+     * Runs [block] on the shared session; reruns it once on a fresh session when a reused one turns out to be dead,
+     * so [block] must only read. Any transport error, including one request timing out, retires the session.
+     */
     private fun <T> withShare(
         config: eu.kanade.tachiyomi.extension.all.smblibrary.SmbConfig,
         block: (DiskShare) -> T,

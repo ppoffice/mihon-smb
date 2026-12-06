@@ -14,9 +14,9 @@
 
 # SMBJ tracks closed sessions, trees and connections through MBassador, which finds the private
 # @Handler methods and the handler invocation constructor by reflection. Without these rules R8
-# strips them, and every Connection.close() logs off an already closed session again and waits
-# out the whole SMB timeout for a reply SMBJ discards.
--keepclassmembers class com.hierynomus.smbj.** {
+# strips them, so a graceful Connection.close() after Session.close() logs the session off again
+# and waits out the whole SMB timeout for a reply SMBJ discards.
+-keepclassmembers class * {
     @net.engio.mbassy.listener.Handler <methods>;
 }
 -keepclassmembers class * implements net.engio.mbassy.dispatch.IHandlerInvocation {
