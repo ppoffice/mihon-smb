@@ -37,6 +37,10 @@ object PathCodec {
 
     fun mangaUrl(relativePath: String): String = "$BASE/manga?path=${enc(normalizeRelativePath(relativePath))}"
 
+    const val COVER_LOOKUP_PATH = "/cover/lookup"
+
+    fun coverLookupUrl(relativePath: String): String = "$BASE$COVER_LOOKUP_PATH?path=${enc(normalizeRelativePath(relativePath))}"
+
     fun rootFilesMangaUrl(): String = "$BASE/manga?type=root-files"
 
     fun isRootFilesManga(url: String): Boolean = params(url)["type"] == "root-files"

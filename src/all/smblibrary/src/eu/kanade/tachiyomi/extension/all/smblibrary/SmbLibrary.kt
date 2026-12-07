@@ -68,16 +68,15 @@ abstract class SmbLibrary :
     override fun fetchMangaDetails(manga: SManga): Observable<SManga> = Observable.fromCallable {
         manga.apply {
             if (PathCodec.isRootFilesManga(url)) {
-                title = RootFilesManga.TITLE
-                description = "Files stored directly in the SMB root. PDF reading is not supported yet."
+                refreshRootFilesDetails()
             } else {
-                val path = PathCodec.mangaPath(url)
-                title = path.substringAfterLast('/')
-                description = "SMB relative path: $path"
+                val config = currentConfig()
+                refreshDirectoryDetails(
+                    list = { repository.list(config, it) },
+                    translateError = repository::translate,
+                    openFile = { repository.openFile(config, it) },
+                )
             }
-            status = SManga.UNKNOWN
-            initialized = true
-            thumbnail_url = BundledCover.URL
         }
     }.subscribeOn(Schedulers.io())
 
@@ -144,16 +143,21 @@ abstract class SmbLibrary :
         }
 
         return when (request.url.encodedPath) {
-            BundledCover.PATH -> PageResponseFactory.fromBytes(
-                url = request.url.toString(),
-                mimeType = "image/png",
-                bytes = BundledCover.bytes,
-            )
+            BundledCover.PATH -> bundledCoverResponse(request)
+            PathCodec.COVER_LOOKUP_PATH -> smbImageResponse {
+                val config = currentConfig()
+                resolveDirectoryCover(
+                    url = request.url.toString(),
+                    list = { repository.list(config, it) },
+                    openFile = { repository.openFile(config, it) },
+                    placeholder = { bundledCoverResponse(request) },
+                )
+            }
             "/page" -> {
                 val descriptor = PathCodec.page(request.url.toString())
                 val config = currentConfig()
                 when (descriptor.type) {
-                    PageType.RemoteImage -> {
+                    PageType.RemoteImage -> smbImageResponse {
                         val handle = repository.openFile(config, descriptor.pagePath)
                         PageResponseFactory.fromRemoteFile(request.url.toString(), descriptor, handle)
                     }
@@ -173,29 +177,15 @@ abstract class SmbLibrary :
         }
     }
 
+    private fun bundledCoverResponse(request: Request): Response = PageResponseFactory.fromBytes(
+        url = request.url.toString(),
+        mimeType = "image/png",
+        bytes = BundledCover.bytes,
+    )
+
     private fun listMangaFolders(sort: MangaSort): List<SManga> {
         val config = currentConfig()
-        val rootEntries = repository.list(config, "")
-        val entries = buildList {
-            addAll(rootEntries.filter { it.isDirectory })
-            RootFilesManga.listingEntry(rootEntries)?.let(::add)
-        }
-        return MangaListingSorter.sorted(
-            entries,
-            sort,
-        ).map { entry ->
-            SManga.create().apply {
-                title = entry.name
-                url = if (entry.isDirectory) {
-                    PathCodec.mangaUrl(entry.relativePath)
-                } else {
-                    PathCodec.rootFilesMangaUrl()
-                }
-                status = SManga.UNKNOWN
-                initialized = true
-                thumbnail_url = BundledCover.URL
-            }
-        }
+        return listMangaFolders(sort, { repository.list(config, it) }, SManga::create)
     }
 
     private fun chapterList(manga: SManga): List<SChapter> {
@@ -207,19 +197,7 @@ abstract class SmbLibrary :
             repository.browse(config) {
                 val entries = list(mangaPath)
                 buildList {
-                    val rootImages = entries.filter { !it.isDirectory && ContentDetector.isSupportedImage(it.name) }
-                    if (rootImages.isNotEmpty()) {
-                        add(
-                            ChapterDescriptor(
-                                mangaPath = mangaPath,
-                                type = ChapterType.RootImages,
-                                chapterPath = "",
-                                name = "本卷",
-                                size = rootImages.sumOf { it.size.coerceAtLeast(0L) },
-                                lastModifiedMillis = rootImages.maxOf { it.lastModifiedMillis },
-                            ),
-                        )
-                    }
+                    rootImageChapter(mangaPath, entries)?.let(::add)
 
                     entries.filter { it.isDirectory }.forEach { folder ->
                         val childEntries = list(folder.relativePath)
@@ -272,20 +250,8 @@ abstract class SmbLibrary :
         }
     }
 
-    private fun imagePages(config: SmbConfig, chapter: ChapterDescriptor, folderPath: String): List<Page> = NaturalSort.sortedBy(
-        repository.list(config, folderPath)
-            .filter { !it.isDirectory && ContentDetector.isSupportedImage(it.name) },
-    ) { it.name }.mapIndexed { index, entry ->
-        val descriptor = PageDescriptor(
-            type = PageType.RemoteImage,
-            mangaPath = chapter.mangaPath,
-            chapterPath = chapter.chapterPath,
-            pagePath = entry.relativePath,
-            index = index,
-            size = entry.size,
-            lastModifiedMillis = entry.lastModifiedMillis,
-        )
-        Page(index, imageUrl = PathCodec.pageUrl(descriptor))
+    private fun imagePages(config: SmbConfig, chapter: ChapterDescriptor, folderPath: String): List<Page> = imagePageDescriptors(chapter, repository.list(config, folderPath)).map { descriptor ->
+        Page(descriptor.index, imageUrl = PathCodec.pageUrl(descriptor))
     }
 
     private fun archivePages(config: SmbConfig, chapter: ChapterDescriptor): List<Page> {

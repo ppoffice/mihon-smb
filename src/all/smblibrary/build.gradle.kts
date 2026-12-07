@@ -31,6 +31,8 @@ dependencies {
     implementation("com.hierynomus:smbj:0.14.0")
     testImplementation(libs.kotlin.stdlib)
     testImplementation(libs.junit)
+    testImplementation(libs.tachiyomi.lib.v14)
+    testImplementation(libs.okhttp.core)
 }
 
 tasks.matching { it.name == "kspDebugUnitTestKotlin" }.configureEach {
