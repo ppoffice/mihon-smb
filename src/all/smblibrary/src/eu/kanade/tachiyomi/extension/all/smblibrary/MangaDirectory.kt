@@ -7,22 +7,28 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Response
 import java.io.IOException
 
-private const val MAX_MANGA_DEPTH = 8
 private val COVER_EXTENSION_PRIORITY = listOf("jpg", "jpeg", "png", "webp", "gif")
 
-internal fun discoverMangaFolders(list: (String) -> List<RemoteEntry>): List<RemoteEntry> {
+internal fun discoverMangaFolders(
+    settings: MangaSettings = MangaSettings(),
+    list: (String) -> List<RemoteEntry>,
+): List<RemoteEntry> {
     val rootEntries = list("")
     return buildList {
         rootEntries.filter { it.isDirectory }.forEach { folder ->
-            val branch = discoverManga(folder, depth = 1, list)
+            val branch = if (settings.discoveryDepth == MangaSettings.DISCOVERY_OFF) null else discoverManga(folder, 1, settings, list)
             if (branch?.expand == true) addAll(branch.entries) else add(folder)
         }
         RootFilesManga.listingEntry(rootEntries)?.let(::add)
     }
 }
 
-internal fun List<RemoteEntry>.toMangaList(sort: MangaSort, createManga: () -> SManga): List<SManga> = MangaListingSorter.sorted(this, sort).map { entry ->
-    createManga().apply { setListingEntry(entry) }
+internal fun List<RemoteEntry>.toMangaList(
+    sort: MangaSort,
+    createManga: () -> SManga,
+    useCover: Boolean = true,
+): List<SManga> = MangaListingSorter.sorted(this, sort).map { entry ->
+    createManga().apply { setListingEntry(entry, useCover) }
 }
 
 private class MangaBranch(val expand: Boolean, val entries: List<RemoteEntry>)
@@ -30,10 +36,9 @@ private class MangaBranch(val expand: Boolean, val entries: List<RemoteEntry>)
 private fun discoverManga(
     folder: RemoteEntry,
     depth: Int,
+    settings: MangaSettings,
     list: (String) -> List<RemoteEntry>,
 ): MangaBranch? {
-    // Fallback entries are only displayed individually if a marker triggers expansion.
-    if (depth == MAX_MANGA_DEPTH) return MangaBranch(false, listOf(folder))
     val entries = try {
         list(folder.relativePath)
     } catch (e: SmbLibraryException.AccessDenied) {
@@ -44,10 +49,14 @@ private fun discoverManga(
     } catch (_: SmbLibraryException.FileRemoved) {
         return null
     }
-    if (entries.any { it.isCoverFile() || it.isComicInfoFile() }) return MangaBranch(true, listOf(folder))
+    if (entries.any { (settings.useCover && it.isCoverFile()) || (settings.readComicInfo && it.isComicInfoFile()) }) {
+        return MangaBranch(true, listOf(folder))
+    }
+    // Unmarked boundary folders are fallback entries, not a reason to expand this branch.
+    if (depth >= settings.discoveryDepth) return MangaBranch(false, listOf(folder))
 
     val children = entries.filter { it.isDirectory }
-    val discovered = children.map { discoverManga(it, depth + 1, list) }
+    val discovered = children.map { discoverManga(it, depth + 1, settings, list) }
     if (discovered.all { it?.entries.isNullOrEmpty() }) return MangaBranch(false, emptyList())
 
     return MangaBranch(
@@ -62,12 +71,12 @@ private fun discoverManga(
     )
 }
 
-private fun SManga.setListingEntry(entry: RemoteEntry) {
+private fun SManga.setListingEntry(entry: RemoteEntry, useCover: Boolean) {
     title = entry.name
     url = if (entry.isDirectory) PathCodec.mangaUrl(entry.relativePath) else PathCodec.rootFilesMangaUrl()
     status = SManga.UNKNOWN
     initialized = !entry.isDirectory
-    thumbnail_url = if (entry.isDirectory) PathCodec.coverLookupUrl(entry.relativePath) else BundledCover.URL
+    thumbnail_url = if (entry.isDirectory && useCover) PathCodec.coverLookupUrl(entry.relativePath) else BundledCover.URL
 }
 
 internal fun SManga.refreshRootFilesDetails() {
@@ -81,14 +90,15 @@ internal fun SManga.refreshRootFilesDetails() {
 internal fun SManga.refreshDirectoryDetails(
     list: (String) -> List<RemoteEntry>,
     translateError: (String, Throwable) -> SmbLibraryException,
+    settings: MangaSettings = MangaSettings(),
     openFile: (String) -> RemoteFileHandle,
 ) {
     val mangaPath = PathCodec.mangaPath(url)
-    val entries = list(mangaPath)
-    val cover = entries.selectCover()?.coverDescriptor(mangaPath)
+    val entries = if (settings.useCover || settings.readComicInfo) list(mangaPath) else emptyList()
+    val cover = if (settings.useCover) entries.selectCover()?.coverDescriptor(mangaPath) else null
     val baseTitle = title.takeIf { it.isNotBlank() } ?: mangaPath.substringAfterLast('/')
     try {
-        val comicInfo = entries.firstOrNull { it.isComicInfoFile() }
+        val comicInfo = entries.firstOrNull { settings.readComicInfo && it.isComicInfoFile() }
             ?.let { entry ->
                 ifPresent {
                     try {
@@ -107,7 +117,7 @@ internal fun SManga.refreshDirectoryDetails(
     } catch (_: IOException) {
     }
     thumbnail_url = cover?.let(PathCodec::pageUrl)
-        ?: thumbnail_url?.takeIf { it.isRealCover(mangaPath) }
+        ?: thumbnail_url?.takeIf { it.isRealCover(mangaPath, checkMissingCover = settings.useCover) }
         ?: BundledCover.URL
 }
 
@@ -121,8 +131,10 @@ internal fun resolveDirectoryCover(
     url: String,
     list: (String) -> List<RemoteEntry>,
     openFile: (String) -> RemoteFileHandle,
+    useCover: Boolean = true,
     placeholder: () -> Response,
 ): Response {
+    if (!useCover) throw IOException("Cover lookup is disabled.")
     val mangaPath = PathCodec.mangaPath(url)
     val cover = list(mangaPath).selectCover()?.coverDescriptor(mangaPath) ?: return placeholder()
     val handle = ifPresent { openFile(cover.pagePath) } ?: return placeholder()
@@ -137,14 +149,14 @@ private inline fun <T> ifPresent(load: () -> T): T? = try {
     null
 }
 
-private fun String.isRealCover(mangaPath: String): Boolean {
+private fun String.isRealCover(mangaPath: String, checkMissingCover: Boolean): Boolean {
     val httpUrl = toHttpUrlOrNull()
         ?: return startsWith('/') || startsWith("file:///") || startsWith("content://")
     if (httpUrl.host != BundledCover.HOST) return true
     if (httpUrl.encodedPath != "/page") return false
     val page = runCatching { PathCodec.page(this) }.getOrNull() ?: return false
     // A versioned URL for the cover just confirmed missing is not a usable fallback.
-    return page.type != PageType.RemoteImage || page.pagePath.substringBeforeLast('/') != mangaPath ||
+    return !checkMissingCover || page.type != PageType.RemoteImage || page.pagePath.substringBeforeLast('/') != mangaPath ||
         !page.pagePath.substringAfterLast('/').isCoverName()
 }
 
@@ -175,9 +187,9 @@ private fun RemoteEntry.isComicInfoFile() = !isDirectory && name.equals("ComicIn
 
 private fun RemoteEntry.isImage() = !isDirectory && ContentDetector.isSupportedImage(name)
 
-internal fun rootImageChapter(mangaPath: String, entries: List<RemoteEntry>): ChapterDescriptor? {
+internal fun rootImageChapter(mangaPath: String, entries: List<RemoteEntry>, useCover: Boolean = true): ChapterDescriptor? {
     val images = entries.filter { it.isImage() }
-    if (images.none { !it.isCoverFile() }) return null
+    if (images.none { !useCover || !it.isCoverFile() }) return null
     // Keep the old root chapter URL, whose size and mtime included the cover.
     return ChapterDescriptor(
         mangaPath = mangaPath,
@@ -189,8 +201,8 @@ internal fun rootImageChapter(mangaPath: String, entries: List<RemoteEntry>): Ch
     )
 }
 
-internal fun imagePageDescriptors(chapter: ChapterDescriptor, entries: List<RemoteEntry>): List<PageDescriptor> = NaturalSort.sortedBy(
-    entries.filter { it.isImage() && (chapter.type != ChapterType.RootImages || !it.isCoverFile()) },
+internal fun imagePageDescriptors(chapter: ChapterDescriptor, entries: List<RemoteEntry>, useCover: Boolean = true): List<PageDescriptor> = NaturalSort.sortedBy(
+    entries.filter { it.isImage() && (!useCover || chapter.type != ChapterType.RootImages || !it.isCoverFile()) },
 ) { it.name }.mapIndexed { index, entry ->
     PageDescriptor(
         type = PageType.RemoteImage,

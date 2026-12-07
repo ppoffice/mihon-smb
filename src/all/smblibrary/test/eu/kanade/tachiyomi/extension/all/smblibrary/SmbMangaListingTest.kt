@@ -1,9 +1,11 @@
 package eu.kanade.tachiyomi.extension.all.smblibrary
 
+import android.content.SharedPreferences
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Test
+import java.lang.reflect.Proxy
 import java.net.SocketTimeoutException
 
 class SmbMangaListingTest {
@@ -59,6 +61,65 @@ class SmbMangaListingTest {
     }
 
     @Test
+    fun changingAnyMangaSettingInvalidatesCachedSearchDiscovery() {
+        val defaults = MangaSettings()
+        val changes = listOf(
+            defaults.copy(discoveryDepth = MangaSettings.DISCOVERY_OFF),
+            defaults.copy(readComicInfo = false),
+            defaults.copy(useCover = false),
+        )
+        for (settings in changes) {
+            val session = FakeSession()
+            session.listing.entries(config, refresh = true, settings = defaults)
+            assertEquals(1, session.browses)
+            session.listing.entries(config, refresh = false, settings = settings)
+            assertEquals(2, session.browses)
+            session.listing.entries(config, refresh = false, settings = settings)
+            assertEquals(2, session.browses)
+        }
+    }
+
+    @Test
+    fun currentMangaSettingsUsesDefaultsForEmptyPreferences() {
+        assertEquals(MangaSettings(3, readComicInfo = true, useCover = true), TestPreferences().preferences.currentMangaSettings())
+    }
+
+    @Test
+    fun discoveryDepthZeroTurnsDiscoveryOff() {
+        val prefs = TestPreferences().preferences
+        prefs.edit().putString(PREF_DISCOVERY_DEPTH, "0").apply()
+        assertEquals(MangaSettings.DISCOVERY_OFF, prefs.currentMangaSettings().discoveryDepth)
+    }
+
+    @Test
+    fun invalidDiscoveryDepthsFallBackToThree() {
+        val prefs = TestPreferences().preferences
+        for (value in listOf("1", "99", "abc")) {
+            prefs.edit().putString(PREF_DISCOVERY_DEPTH, value).apply()
+            assertEquals(value, 3, prefs.currentMangaSettings().discoveryDepth)
+        }
+    }
+
+    @Test
+    fun editingEachMangaPreferenceNotifiesTheCacheInvalidationListener() {
+        val changes: List<(SharedPreferences.Editor) -> SharedPreferences.Editor> = listOf(
+            { it.putString("smb_discovery_depth", "0") },
+            { it.putBoolean("smb_read_comic_info", false) },
+            { it.putBoolean("smb_use_cover", false) },
+        )
+        for (change in changes) {
+            val prefs = TestPreferences().preferences
+            val session = FakeSession()
+            prefs.registerOnSharedPreferenceChangeListener(session.listing.preferenceChangeListener)
+            session.listing.entries(config, refresh = false)
+            change(prefs.edit()).apply()
+            // Pass the same discovery options so only the listener can invalidate this snapshot.
+            session.listing.entries(config, refresh = false)
+            assertEquals(2, session.browses)
+        }
+    }
+
+    @Test
     fun searchRetriesAfterFailedScanWithoutUsingStaleOrPartialResults() {
         for (seedCache in listOf(false, true)) {
             val session = FakeSession()
@@ -110,6 +171,45 @@ class SmbMangaListingTest {
             },
             nowMillis = { nowMillis },
         )
+    }
+
+    private class TestPreferences {
+        private val values = mutableMapOf<String, Any>()
+        private val listeners = mutableListOf<SharedPreferences.OnSharedPreferenceChangeListener>()
+
+        val preferences = proxy(SharedPreferences::class.java) { _, name, args ->
+            when (name) {
+                "getString", "getBoolean" -> values[args[0]] ?: args[1]
+                "registerOnSharedPreferenceChangeListener" -> {
+                    listeners += args[0] as SharedPreferences.OnSharedPreferenceChangeListener
+                    null
+                }
+                "edit" -> editor()
+                else -> error("Unexpected preference call: $name")
+            }
+        }
+
+        private fun editor(): SharedPreferences.Editor {
+            val pending = mutableMapOf<String, Any>()
+            return proxy(SharedPreferences.Editor::class.java) { instance, name, args ->
+                when (name) {
+                    "putString", "putBoolean" -> instance.also { pending[args[0] as String] = args[1] }
+                    "apply" -> {
+                        pending.forEach { (key, value) ->
+                            if (values.put(key, value) != value) listeners.forEach { it.onSharedPreferenceChanged(preferences, key) }
+                        }
+                        null
+                    }
+                    else -> error("Unexpected preference editor call: $name")
+                }
+            }
+        }
+
+        private fun <T> proxy(type: Class<T>, invoke: (Any, String, Array<out Any>) -> Any?): T = type.cast(
+            Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { instance, method, args ->
+                invoke(instance, method.name, args ?: emptyArray())
+            },
+        )!!
     }
 
     companion object {

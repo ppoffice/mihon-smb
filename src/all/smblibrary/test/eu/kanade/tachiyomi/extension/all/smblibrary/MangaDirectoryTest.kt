@@ -36,7 +36,7 @@ class MangaDirectoryTest {
             mapOf(cover.name to "jpg"),
             roots = listOf(folder(BOOK), folder("Another work"), folder("Third work")),
         )
-        val mangas = discoverMangaFolders(remote::list).toMangaList(MangaSort.DEFAULT, ::TestManga)
+        val mangas = discoverMangaFolders(list = remote::list).toMangaList(MangaSort.DEFAULT, ::TestManga)
         assertEquals(3, mangas.size)
         assertTrue(mangas.none { it.initialized })
         val manga = mangas.single { it.url == PathCodec.mangaUrl(BOOK) }
@@ -66,7 +66,7 @@ class MangaDirectoryTest {
             "No markers" to listOf(folder("No markers/Work")),
             "No markers/Work" to listOf(file("No markers/Work/1.jpg")),
         )
-        val mangas = discover(tree, listed)
+        val mangas = discover(tree, listed, MangaSettings(discoveryDepth = 8))
         assertEquals(
             setOf("Author/With cover", "Author/With XML", "Author/Unmarked", "No markers"),
             mangas.map { PathCodec.mangaPath(it.url) }.toSet(),
@@ -86,6 +86,56 @@ class MangaDirectoryTest {
             "Group/Author/Work" to listOf(file("Group/Author/Work/ComicInfo.xml")),
         )
         assertEquals("Group/Author/Work", PathCodec.mangaPath(discover(tree).single().url))
+    }
+
+    @Test
+    fun discoveryOffListsOnlyTheRootAndReturnsItsDirectFolders() {
+        val listed = mutableListOf<String>()
+        val tree = mapOf(
+            "" to listOf(folder("Author"), folder("Another author")),
+            "Author" to listOf(folder("Author/Marked")),
+            "Author/Marked" to listOf(file("Author/Marked/cover.jpg")),
+        )
+        val settings = MangaSettings(discoveryDepth = MangaSettings.DISCOVERY_OFF)
+        assertEquals(setOf("Author", "Another author"), discover(tree, listed, settings).map { PathCodec.mangaPath(it.url) }.toSet())
+        assertEquals(listOf(""), listed)
+    }
+
+    @Test
+    fun depthTwoReadsSecondLevelMarkersButDoesNotListDescendants() {
+        val marked = "Author/Marked"
+        val fallback = "Author/Fallback"
+        val deeper = "$fallback/Chapter"
+        val tree = mapOf(
+            "" to listOf(folder("Author")),
+            "Author" to listOf(folder(marked), folder(fallback)),
+            marked to listOf(file("$marked/cover.jpg")),
+            fallback to listOf(folder(deeper)),
+            deeper to listOf(file("$deeper/ComicInfo.xml")),
+        )
+        val listed = mutableListOf<String>()
+        val mangas = discover(tree, listed, MangaSettings(discoveryDepth = 2))
+        assertEquals(setOf(marked, fallback), mangas.map { PathCodec.mangaPath(it.url) }.toSet())
+        assertEquals(listOf("", "Author", marked, fallback), listed)
+    }
+
+    @Test
+    fun defaultDepthThreeKeepsUnmarkedBranchWhenOnlyAFourthLevelWorkIsMarked() {
+        val work = "Group/Section/Author/Work"
+        val tree = mapOf(
+            "" to listOf(folder("Group")),
+            "Group" to listOf(folder("Group/Section")),
+            "Group/Section" to listOf(folder("Group/Section/Author")),
+            "Group/Section/Author" to listOf(folder(work)),
+            work to listOf(file("$work/ComicInfo.xml")),
+        )
+        val listed = mutableListOf<String>()
+        val defaults = MangaSettings()
+        assertEquals(3, defaults.discoveryDepth)
+        assertTrue(defaults.readComicInfo)
+        assertTrue(defaults.useCover)
+        assertEquals("Group", PathCodec.mangaPath(discover(tree, listed).single().url))
+        assertEquals(listOf("", "Group", "Group/Section", "Group/Section/Author"), listed)
     }
 
     @Test
@@ -110,8 +160,9 @@ class MangaDirectoryTest {
         val paths = (1..9).runningFold("") { path, depth -> listOf(path, "d$depth").filter { it.isNotEmpty() }.joinToString("/") }
         val tree = paths.zipWithNext().associate { (parent, child) -> parent to listOf(folder(child)) }
         val listed = mutableListOf<String>()
-        assertEquals(paths[1], PathCodec.mangaPath(discover(tree, listed).single().url))
-        assertEquals(paths.take(8), listed)
+        val settings = MangaSettings(discoveryDepth = 8)
+        assertEquals(paths[1], PathCodec.mangaPath(discover(tree, listed, settings).single().url))
+        assertEquals(paths.take(9), listed)
 
         val marked = "${paths[1]}/Marked"
         val expandedTree = tree + mapOf(
@@ -119,8 +170,8 @@ class MangaDirectoryTest {
             marked to listOf(file("$marked/cover.jpg")),
         )
         listed.clear()
-        assertEquals(setOf(marked, paths[8]), discover(expandedTree, listed).map { PathCodec.mangaPath(it.url) }.toSet())
-        assertEquals(paths.take(8) + marked, listed)
+        assertEquals(setOf(marked, paths[8]), discover(expandedTree, listed, settings).map { PathCodec.mangaPath(it.url) }.toSet())
+        assertEquals(paths.take(9) + marked, listed)
     }
 
     @Test
@@ -237,7 +288,7 @@ class MangaDirectoryTest {
     @Test
     fun othersListingIsInitializedAndDetailsStayUnchanged() {
         val remote = Directory(emptyList(), roots = listOf(RemoteEntry("Loose.cbz", "Loose.cbz", false, 1, 1)))
-        val others = discoverMangaFolders(remote::list).toMangaList(MangaSort.DEFAULT, ::TestManga).single()
+        val others = discoverMangaFolders(list = remote::list).toMangaList(MangaSort.DEFAULT, ::TestManga).single()
         assertTrue(others.initialized)
         assertEquals("others", others.title)
         assertEquals(PathCodec.rootFilesMangaUrl(), others.url)
@@ -286,6 +337,68 @@ class MangaDirectoryTest {
         assertEquals(cover.size, page.size)
         assertEquals(cover.lastModifiedMillis, page.lastModifiedMillis)
         assertNull(rootImageChapter(work, tree.getValue(work)))
+    }
+
+    @Test
+    fun comicInfoOffIgnoresItsMarkerAndPreservesDetailsWithoutOpeningXml() {
+        val xml = entry("ComicInfo.xml")
+        val settings = MangaSettings(readComicInfo = false)
+        val work = "Author/$BOOK"
+        val tree = mapOf("" to listOf(folder("Author")), "Author" to listOf(folder(work)), work to listOf(file("$work/ComicInfo.xml")))
+        assertEquals("Author", PathCodec.mangaPath(discover(tree, settings = settings).single().url))
+
+        val manga = mangaWithMetadata()
+        manga.refreshDirectoryDetails({ listOf(xml) }, translateError, settings) { error("ComicInfo is disabled") }
+        assertEquals("Book title", manga.title)
+        assertEquals("Author", manga.author)
+        assertEquals("Artist", manga.artist)
+        assertEquals("Genre", manga.genre)
+        assertEquals("Description", manga.description)
+        assertEquals(SManga.COMPLETED, manga.status)
+
+        val fresh = manga().apply { title = " " }
+        fresh.refreshDirectoryDetails({ listOf(xml) }, translateError, settings) { error("ComicInfo is disabled") }
+        assertEquals(BOOK, fresh.title)
+    }
+
+    @Test
+    fun coverOffUsesLegacyListingAndRootPagesAndKeepsRealThumbnailUrls() {
+        val settings = MangaSettings(useCover = false)
+        val work = "Author/$BOOK"
+        val tree = mapOf("" to listOf(folder("Author")), "Author" to listOf(folder(work)), work to listOf(file("$work/cover.png")))
+        val listing = discover(tree, settings = settings).single()
+        assertEquals("Author", PathCodec.mangaPath(listing.url))
+        assertEquals(BundledCover.URL, listing.thumbnail_url)
+        assertFalse(listing.initialized)
+
+        val cover = entry("cover.png", 25, 500)
+        val page = entry("001.png", 10, 200)
+        val files = listOf(cover, page)
+        val enabled = rootImageChapter(BOOK, files)!!
+        val disabled = rootImageChapter(BOOK, files, useCover = false)!!
+        val legacyUrl = "https://smb.library.local/chapter?manga=Works+%26+Art&type=root&path=&size=35&mtime=500"
+        assertEquals(legacyUrl, PathCodec.chapterUrl(enabled))
+        assertEquals(legacyUrl, PathCodec.chapterUrl(disabled))
+        assertEquals(listOf(page.relativePath), imagePageDescriptors(enabled, files).map { it.pagePath })
+        assertEquals(listOf(page.relativePath, cover.relativePath), imagePageDescriptors(disabled, files, useCover = false).map { it.pagePath })
+        assertEquals(cover.relativePath, imagePageDescriptors(rootImageChapter(BOOK, listOf(cover), useCover = false)!!, listOf(cover), useCover = false).single().pagePath)
+
+        val manga = manga()
+        Directory(files).refresh(manga)
+        val storedCover = manga.thumbnail_url!!
+        assertEquals(cover.relativePath, PathCodec.page(storedCover).pagePath)
+        manga.refreshDirectoryDetails({ files }, translateError, settings) { error("Should not open the cover") }
+        assertEquals(storedCover, manga.thumbnail_url)
+    }
+
+    @Test
+    fun coverLookupThrowsIOExceptionWhenCoverImagesAreDisabled() {
+        val lookupUrl = PathCodec.coverLookupUrl(BOOK)
+        assertThrows(IOException::class.java) {
+            resolveDirectoryCover(lookupUrl, { error("Should not list the directory") }, { error("Should not open a cover") }, useCover = false) {
+                error("Should not return a cacheable placeholder")
+            }
+        }
     }
 
     @Test
@@ -683,11 +796,15 @@ class MangaDirectoryTest {
         }
     }
 
-    private fun discover(tree: Map<String, List<RemoteEntry>>, listed: MutableList<String> = mutableListOf()): List<SManga> =
-        discoverMangaFolders { path ->
+    private fun discover(
+        tree: Map<String, List<RemoteEntry>>,
+        listed: MutableList<String> = mutableListOf(),
+        settings: MangaSettings = MangaSettings(),
+    ): List<SManga> =
+        discoverMangaFolders(settings) { path ->
             listed += path
             tree.getValue(path)
-        }.toMangaList(MangaSort.DEFAULT, ::TestManga)
+        }.toMangaList(MangaSort.DEFAULT, ::TestManga, settings.useCover)
 
     private fun manga(): SManga = discover(mapOf("" to listOf(folder(BOOK)), BOOK to emptyList())).single()
 
@@ -747,7 +864,7 @@ class MangaDirectoryTest {
             return RemoteFileHandle(path, stream, listOf(stream, AutoCloseable { closed += path }))
         }
 
-        fun refresh(manga: SManga) = manga.refreshDirectoryDetails(::list, translateError, ::open)
+        fun refresh(manga: SManga) = manga.refreshDirectoryDetails(::list, translateError, openFile = ::open)
     }
 
     private class TestManga : SManga {

@@ -7,6 +7,7 @@ import android.text.InputType
 import android.util.Base64
 import android.widget.Toast
 import androidx.preference.EditTextPreference
+import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.network.GET
@@ -42,13 +43,8 @@ abstract class SmbLibrary :
 
     private val repository = SmbRepository()
     private val mangaListing = MangaListing(repository::browse)
-    private val listingPreferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        when (key) {
-            null, PREF_USERNAME, PREF_PASSWORD, PREF_DOMAIN, PREF_TIMEOUT -> mangaListing.invalidate()
-        }
-    }
     private val preferences: SharedPreferences by getPreferencesLazy {
-        registerOnSharedPreferenceChangeListener(listingPreferenceListener)
+        registerOnSharedPreferenceChangeListener(mangaListing.preferenceChangeListener)
     }
     private val archiveCache = ArchiveCache(repository, ::archiveCacheMaxBytes)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -82,6 +78,7 @@ abstract class SmbLibrary :
                 refreshDirectoryDetails(
                     list = { repository.list(config, it) },
                     translateError = repository::translate,
+                    settings = preferences.currentMangaSettings(),
                     openFile = { repository.openFile(config, it) },
                 )
             }
@@ -111,6 +108,38 @@ abstract class SmbLibrary :
         screen.addPreference(textPreference(screen, PREF_PASSWORD, "Password", "Not shown", password = true))
         screen.addPreference(textPreference(screen, PREF_DOMAIN, "Domain", "Optional domain or workgroup"))
         screen.addPreference(textPreference(screen, PREF_TIMEOUT, "Connection timeout (ms)", "10000", defaultValue = "10000", number = true))
+        val depths = (2..MangaSettings.MAX_DEPTH).map(Int::toString).toTypedArray()
+        screen.addPreference(
+            ListPreference(screen.context).apply {
+                key = PREF_DISCOVERY_DEPTH
+                title = "Manga discovery depth"
+                entries = arrayOf("Off (legacy)") + depths
+                entryValues = arrayOf(MangaSettings.DISCOVERY_OFF.toString()) + depths
+                setDefaultValue(MangaSettings.DEFAULT_DEPTH.toString())
+                fun depthLabel(raw: String?) = entries[findIndexOfValue(parseDiscoveryDepth(raw).toString())]
+                summary = depthLabel(preferences.getString(PREF_DISCOVERY_DEPTH, null))
+                setOnPreferenceChangeListener { _, newValue ->
+                    summary = depthLabel(newValue as String)
+                    true
+                }
+            },
+        )
+        screen.addPreference(
+            SwitchPreferenceCompat(screen.context).apply {
+                key = PREF_READ_COMIC_INFO
+                title = "Read ComicInfo.xml"
+                summary = "Load manga metadata and use ComicInfo.xml for discovery"
+                setDefaultValue(DEFAULT_MANGA_SETTINGS.readComicInfo)
+            },
+        )
+        screen.addPreference(
+            SwitchPreferenceCompat(screen.context).apply {
+                key = PREF_USE_COVER
+                title = "Use cover images"
+                summary = "Use top-level cover images for discovery and thumbnails instead of treating them as pages"
+                setDefaultValue(DEFAULT_MANGA_SETTINGS.useCover)
+            },
+        )
         screen.addPreference(
             textPreference(
                 screen,
@@ -158,6 +187,7 @@ abstract class SmbLibrary :
                     url = request.url.toString(),
                     list = { repository.list(config, it) },
                     openFile = { repository.openFile(config, it) },
+                    useCover = preferences.useCoverImages(),
                     placeholder = { bundledCoverResponse(request) },
                 )
             }
@@ -191,7 +221,10 @@ abstract class SmbLibrary :
         bytes = BundledCover.bytes,
     )
 
-    private fun listMangaFolders(sort: MangaSort, refresh: Boolean): List<SManga> = mangaListing.entries(currentConfig(), refresh).toMangaList(sort, SManga::create)
+    private fun listMangaFolders(sort: MangaSort, refresh: Boolean): List<SManga> {
+        val settings = preferences.currentMangaSettings()
+        return mangaListing.entries(currentConfig(), refresh, settings).toMangaList(sort, SManga::create, settings.useCover)
+    }
 
     internal class MangaListing(
         private val browse: (SmbConfig, DirectoryBrowser.() -> List<RemoteEntry>) -> List<RemoteEntry>,
@@ -200,6 +233,7 @@ abstract class SmbLibrary :
         private class Discovery(
             val namespace: String,
             val preferenceRevision: Any,
+            val settings: MangaSettings,
             val scannedAtMillis: Long,
             val entries: List<RemoteEntry>,
         )
@@ -213,16 +247,25 @@ abstract class SmbLibrary :
         @Volatile
         private var preferenceRevision = Any()
 
+        val preferenceChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            when (key) {
+                null, PREF_USERNAME, PREF_PASSWORD, PREF_DOMAIN, PREF_TIMEOUT,
+                PREF_DISCOVERY_DEPTH, PREF_READ_COMIC_INFO, PREF_USE_COVER,
+                -> invalidate()
+            }
+        }
+
         fun invalidate() {
             preferenceRevision = Any()
         }
 
-        fun entries(config: SmbConfig, refresh: Boolean): List<RemoteEntry> {
+        fun entries(config: SmbConfig, refresh: Boolean, settings: MangaSettings = MangaSettings()): List<RemoteEntry> {
             val namespace = config.cacheNamespace
             val revision = preferenceRevision
             val initial = cached
             fun isFresh(snapshot: Discovery) = snapshot.namespace == namespace &&
-                snapshot.preferenceRevision === revision && nowMillis() - snapshot.scannedAtMillis < DISCOVERY_TTL_MILLIS
+                snapshot.preferenceRevision === revision && snapshot.settings == settings &&
+                nowMillis() - snapshot.scannedAtMillis < DISCOVERY_TTL_MILLIS
 
             if (!refresh && initial != null && isFresh(initial)) return initial.entries
             return synchronized(scanLock) {
@@ -231,8 +274,8 @@ abstract class SmbLibrary :
                     return@synchronized current.entries
                 }
                 cached = null
-                browse(config) { discoverMangaFolders(::list) }.also { entries ->
-                    cached = Discovery(namespace, revision, nowMillis(), entries)
+                browse(config) { discoverMangaFolders(settings, ::list) }.also { entries ->
+                    cached = Discovery(namespace, revision, settings, nowMillis(), entries)
                 }
             }
         }
@@ -244,10 +287,11 @@ abstract class SmbLibrary :
             RootFilesManga.archiveChapters(repository.list(config, ""))
         } else {
             val mangaPath = PathCodec.mangaPath(manga.url)
+            val useCover = preferences.useCoverImages()
             repository.browse(config) {
                 val entries = list(mangaPath)
                 buildList {
-                    rootImageChapter(mangaPath, entries)?.let(::add)
+                    rootImageChapter(mangaPath, entries, useCover)?.let(::add)
 
                     entries.filter { it.isDirectory }.forEach { folder ->
                         val childEntries = list(folder.relativePath)
@@ -300,7 +344,7 @@ abstract class SmbLibrary :
         }
     }
 
-    private fun imagePages(config: SmbConfig, chapter: ChapterDescriptor, folderPath: String): List<Page> = imagePageDescriptors(chapter, repository.list(config, folderPath)).map { descriptor ->
+    private fun imagePages(config: SmbConfig, chapter: ChapterDescriptor, folderPath: String): List<Page> = imagePageDescriptors(chapter, repository.list(config, folderPath), preferences.useCoverImages()).map { descriptor ->
         Page(descriptor.index, imageUrl = PathCodec.pageUrl(descriptor))
     }
 

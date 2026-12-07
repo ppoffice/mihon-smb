@@ -21,7 +21,7 @@ RAR/CBR, PDF, EPUB, 7z, nested archives, metadata scraping and cover generation 
 
 ## Mapping Rules
 
-- Discovery starts below the configured SMB root and stops at a direct cover image or `ComicInfo.xml` file (case-insensitive). At depth 8, folders are treated as unmarked without listing them; unmarked branches without discovered works remain grouped into one manga, even if they have no readable chapters.
+- Discovery starts below the configured SMB root and stops where a direct cover image or `ComicInfo.xml` is found (case-insensitive), if enabled. The depth limit is inclusive: the root's direct subfolders are depth 1. Unmarked branches without discovered works remain grouped into one manga, even if they have no readable chapters.
 - Inaccessible or missing subfolders are skipped when their parent is expanded. An inaccessible top-level folder still appears as a manga.
 - An expanded folder with its own readable images or ZIP/CBZ stays in the list with its original chapters. If a series folder is unmarked but its chapter folders have cover or XML markers, those chapters can appear as individual manga.
 - Loose `.zip`, `.cbz`, and `.pdf` files in the SMB root are grouped into a virtual manga named `others`; its modification time is the newest matching file.
@@ -59,6 +59,9 @@ Downloads use temporary files, storage sync, atomic replacement, and one striped
 - Domain, optional
 - Connection timeout
 - Archive cache size in MiB, default `2048`
+- Manga discovery depth: `Off (legacy)` or `2` through `8`, default `3`. Off lists only the configured root and treats every direct subfolder as a manga.
+- Read ComicInfo.xml, enabled by default. Turning it off skips metadata loading and ignores `ComicInfo.xml` during discovery.
+- Use cover images, enabled by default. Turning it off ignores cover markers, keeps existing real thumbnail URLs, and treats top-level cover images as regular pages. Toggling this setting changes the `本卷` page count: a cover-only `本卷` can appear or disappear, and saved page positions shift when a cover sorts before the current page.
 
 Credentials are read only from Android preferences. Passwords are password-input fields and are never logged or encoded into manga/chapter/page URLs.
 
