@@ -116,10 +116,13 @@ abstract class SmbLibrary :
                 entries = arrayOf("Off (legacy)") + depths
                 entryValues = arrayOf(MangaSettings.DISCOVERY_OFF.toString()) + depths
                 setDefaultValue(MangaSettings.DEFAULT_DEPTH.toString())
-                fun depthLabel(raw: String?) = entries[findIndexOfValue(parseDiscoveryDepth(raw).toString())]
-                summary = depthLabel(preferences.getString(PREF_DISCOVERY_DEPTH, null))
+                fun depthSummary(raw: String?): String {
+                    val label = entries[findIndexOfValue(parseDiscoveryDepth(raw).toString())]
+                    return "Folder levels below the root to search for a cover image or ComicInfo.xml. Off lists only the root's direct folders.\nCurrent: $label"
+                }
+                summary = depthSummary(preferences.getString(PREF_DISCOVERY_DEPTH, null))
                 setOnPreferenceChangeListener { _, newValue ->
-                    summary = depthLabel(newValue as String)
+                    summary = depthSummary(newValue as String)
                     true
                 }
             },
