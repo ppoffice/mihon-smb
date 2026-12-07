@@ -40,8 +40,16 @@ abstract class SmbLibrary :
         .addInterceptor(::interceptSmbImage)
         .build()
 
-    private val preferences: SharedPreferences by getPreferencesLazy()
     private val repository = SmbRepository()
+    private val mangaListing = MangaListing(repository::browse)
+    private val listingPreferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        when (key) {
+            null, PREF_USERNAME, PREF_PASSWORD, PREF_DOMAIN, PREF_TIMEOUT -> mangaListing.invalidate()
+        }
+    }
+    private val preferences: SharedPreferences by getPreferencesLazy {
+        registerOnSharedPreferenceChangeListener(listingPreferenceListener)
+    }
     private val archiveCache = ArchiveCache(repository, ::archiveCacheMaxBytes)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val placeholderHtmlBytes by lazy { createPlaceholderHtml().toByteArray(Charsets.UTF_8) }
@@ -50,13 +58,13 @@ abstract class SmbLibrary :
     }
 
     override fun fetchPopularManga(page: Int): Observable<MangasPage> = Observable.fromCallable {
-        MangasPage(listMangaFolders(MangaSort.DEFAULT), hasNextPage = false)
+        MangasPage(listMangaFolders(MangaSort.DEFAULT, refresh = true), hasNextPage = false)
     }.subscribeOn(Schedulers.io())
 
     override fun fetchSearchManga(page: Int, query: String, filters: FilterList): Observable<MangasPage> = Observable.fromCallable {
         val normalizedQuery = query.trim()
         val sort = filters.filterIsInstance<MangaSortFilter>().firstOrNull()?.selected ?: MangaSort.DEFAULT
-        val mangas = listMangaFolders(sort)
+        val mangas = listMangaFolders(sort, refresh = false)
             .filter { normalizedQuery.isEmpty() || it.title.contains(normalizedQuery, ignoreCase = true) }
         MangasPage(mangas, hasNextPage = false)
     }.subscribeOn(Schedulers.io())
@@ -183,9 +191,51 @@ abstract class SmbLibrary :
         bytes = BundledCover.bytes,
     )
 
-    private fun listMangaFolders(sort: MangaSort): List<SManga> {
-        val config = currentConfig()
-        return listMangaFolders(sort, { repository.list(config, it) }, SManga::create)
+    private fun listMangaFolders(sort: MangaSort, refresh: Boolean): List<SManga> = mangaListing.entries(currentConfig(), refresh).toMangaList(sort, SManga::create)
+
+    internal class MangaListing(
+        private val browse: (SmbConfig, DirectoryBrowser.() -> List<RemoteEntry>) -> List<RemoteEntry>,
+        private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000 },
+    ) {
+        private class Discovery(
+            val namespace: String,
+            val preferenceRevision: Any,
+            val scannedAtMillis: Long,
+            val entries: List<RemoteEntry>,
+        )
+
+        private val scanLock = Any()
+
+        @Volatile
+        private var cached: Discovery? = null
+
+        // Connection settings not included in the archive namespace must invalidate discovery too.
+        @Volatile
+        private var preferenceRevision = Any()
+
+        fun invalidate() {
+            preferenceRevision = Any()
+        }
+
+        fun entries(config: SmbConfig, refresh: Boolean): List<RemoteEntry> {
+            val namespace = config.cacheNamespace
+            val revision = preferenceRevision
+            val initial = cached
+            fun isFresh(snapshot: Discovery) = snapshot.namespace == namespace &&
+                snapshot.preferenceRevision === revision && nowMillis() - snapshot.scannedAtMillis < DISCOVERY_TTL_MILLIS
+
+            if (!refresh && initial != null && isFresh(initial)) return initial.entries
+            return synchronized(scanLock) {
+                val current = cached
+                if (current != null && (!refresh || current !== initial) && isFresh(current)) {
+                    return@synchronized current.entries
+                }
+                cached = null
+                browse(config) { discoverMangaFolders(::list) }.also { entries ->
+                    cached = Discovery(namespace, revision, nowMillis(), entries)
+                }
+            }
+        }
     }
 
     private fun chapterList(manga: SManga): List<SChapter> {
@@ -417,6 +467,7 @@ abstract class SmbLibrary :
     override fun imageUrlParse(response: Response): String = throw UnsupportedOperationException()
 
     companion object {
+        private const val DISCOVERY_TTL_MILLIS = 5 * 60 * 1000L
         private const val PREF_HOST = "smb_host"
         private const val PREF_PORT = "smb_port"
         private const val PREF_SHARE = "smb_share"

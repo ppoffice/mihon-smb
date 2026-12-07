@@ -21,9 +21,10 @@ RAR/CBR, PDF, EPUB, 7z, nested archives, metadata scraping and cover generation 
 
 ## Mapping Rules
 
-- Direct folders under the configured SMB root are listed as manga.
+- Discovery starts below the configured SMB root and stops at a direct `cover.jpg` or `ComicInfo.xml` file (case-insensitive). At depth 8, folders are treated as unmarked without listing them; unmarked branches without discovered works remain grouped into one manga, even if they have no readable chapters.
+- Inaccessible or missing subfolders are skipped when their parent is expanded. An inaccessible top-level folder still appears as a manga.
+- An expanded folder with its own readable images or ZIP/CBZ stays in the list with its original chapters. If a series folder is unmarked but its chapter folders have cover or XML markers, those chapters can appear as individual manga.
 - Loose `.zip`, `.cbz`, and `.pdf` files in the SMB root are grouped into a virtual manga named `others`; its modification time is the newest matching file.
-- Folders without supported manga content remain visible and open with an empty chapter list.
 - Manga can be sorted by natural name or SMB last-modified time, in ascending or descending order. The default is last modified descending (newest first).
 - Direct image subfolders under a manga folder become chapters.
 - `.zip` and `.cbz` files directly under a manga folder become chapters.
@@ -33,7 +34,7 @@ RAR/CBR, PDF, EPUB, 7z, nested archives, metadata scraping and cover generation 
 
 ## Covers
 
-Every manga uses the same bundled SMB Library placeholder cover. A fixed, versioned pseudo-HTTPS URL is handled by the source's own OkHttp interceptor, which returns the PNG bundled in the extension APK without network or NAS access. Browsing performs only the root directory listing and does not open child folders, images, or archives to derive thumbnails.
+The browse list uses directory listings only; it does not open covers, XML, or archives. A thumbnail request loads the manga's direct `cover.jpg` on demand or returns the bundled placeholder. Details read the direct `ComicInfo.xml` and version the cover URL using its size and modification time.
 
 ## Build
 

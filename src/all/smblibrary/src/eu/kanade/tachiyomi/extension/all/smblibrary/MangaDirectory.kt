@@ -1,24 +1,64 @@
 package eu.kanade.tachiyomi.extension.all.smblibrary
 
+import com.hierynomus.mserref.NtStatus
 import com.hierynomus.mssmb2.SMBApiException
 import eu.kanade.tachiyomi.source.model.SManga
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Response
 import java.io.IOException
 
-internal fun listMangaFolders(
-    sort: MangaSort,
-    list: (String) -> List<RemoteEntry>,
-    createManga: () -> SManga,
-): List<SManga> {
+private const val MAX_MANGA_DEPTH = 8
+
+internal fun discoverMangaFolders(list: (String) -> List<RemoteEntry>): List<RemoteEntry> {
     val rootEntries = list("")
-    val entries = buildList {
-        addAll(rootEntries.filter { it.isDirectory })
+    return buildList {
+        rootEntries.filter { it.isDirectory }.forEach { folder ->
+            val branch = discoverManga(folder, depth = 1, list)
+            if (branch?.expand == true) addAll(branch.entries) else add(folder)
+        }
         RootFilesManga.listingEntry(rootEntries)?.let(::add)
     }
-    return MangaListingSorter.sorted(entries, sort).map { entry ->
-        createManga().apply { setListingEntry(entry) }
+}
+
+internal fun List<RemoteEntry>.toMangaList(sort: MangaSort, createManga: () -> SManga): List<SManga> = MangaListingSorter.sorted(this, sort).map { entry ->
+    createManga().apply { setListingEntry(entry) }
+}
+
+private class MangaBranch(val expand: Boolean, val entries: List<RemoteEntry>)
+
+private fun discoverManga(
+    folder: RemoteEntry,
+    depth: Int,
+    list: (String) -> List<RemoteEntry>,
+): MangaBranch? {
+    // Fallback entries are only displayed individually if a marker triggers expansion.
+    if (depth == MAX_MANGA_DEPTH) return MangaBranch(false, listOf(folder))
+    val entries = try {
+        list(folder.relativePath)
+    } catch (e: SmbLibraryException.AccessDenied) {
+        if ((e.cause as? SMBApiException)?.statusCode != NtStatus.STATUS_ACCESS_DENIED.value) throw e
+        return null
+    } catch (_: SmbLibraryException.PathMissing) {
+        return null
+    } catch (_: SmbLibraryException.FileRemoved) {
+        return null
     }
+    if (entries.any { it.isCoverFile() || it.isComicInfoFile() }) return MangaBranch(true, listOf(folder))
+
+    val children = entries.filter { it.isDirectory }
+    val discovered = children.map { discoverManga(it, depth + 1, list) }
+    if (discovered.all { it?.entries.isNullOrEmpty() }) return MangaBranch(false, emptyList())
+
+    return MangaBranch(
+        expand = discovered.any { it?.expand == true },
+        entries = buildList {
+            if (entries.any { it.isImage() || (!it.isDirectory && ContentDetector.isArchive(it.name)) }) add(folder)
+            children.forEachIndexed { index, child ->
+                val branch = discovered[index] ?: return@forEachIndexed
+                addAll(branch.entries.ifEmpty { listOf(child) })
+            }
+        },
+    )
 }
 
 private fun SManga.setListingEntry(entry: RemoteEntry) {
@@ -47,7 +87,7 @@ internal fun SManga.refreshDirectoryDetails(
     val cover = entries.firstOrNull { it.isCoverFile() }?.coverDescriptor(mangaPath)
     val baseTitle = title.takeIf { it.isNotBlank() } ?: mangaPath.substringAfterLast('/')
     try {
-        val comicInfo = entries.firstOrNull { !it.isDirectory && it.name.equals("ComicInfo.xml", ignoreCase = true) }
+        val comicInfo = entries.firstOrNull { it.isComicInfoFile() }
             ?.let { entry ->
                 ifPresent {
                     try {
@@ -120,6 +160,8 @@ private fun RemoteEntry.coverDescriptor(mangaPath: String) = PageDescriptor(
 private fun String.isCoverName() = equals("cover.jpg", ignoreCase = true)
 
 private fun RemoteEntry.isCoverFile() = !isDirectory && name.isCoverName()
+
+private fun RemoteEntry.isComicInfoFile() = !isDirectory && name.equals("ComicInfo.xml", ignoreCase = true)
 
 private fun RemoteEntry.isImage() = !isDirectory && ContentDetector.isSupportedImage(name)
 

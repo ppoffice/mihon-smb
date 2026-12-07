@@ -36,11 +36,11 @@ class MangaDirectoryTest {
             mapOf(cover.name to "jpg"),
             roots = listOf(folder(BOOK), folder("Another work"), folder("Third work")),
         )
-        val mangas = listMangaFolders(MangaSort.DEFAULT, remote::list, ::TestManga)
+        val mangas = discoverMangaFolders(remote::list).toMangaList(MangaSort.DEFAULT, ::TestManga)
         assertEquals(3, mangas.size)
         assertTrue(mangas.none { it.initialized })
         val manga = mangas.single { it.url == PathCodec.mangaUrl(BOOK) }
-        assertEquals(listOf(""), remote.listed)
+        assertEquals(listOf("", BOOK, "Another work", "Third work"), remote.listed)
         assertTrue(remote.opened.isEmpty())
         resolveDirectoryCover(manga.thumbnail_url!!, remote::list, remote::open) {
             error("A listed cover must not use a placeholder")
@@ -48,15 +48,196 @@ class MangaDirectoryTest {
             assertEquals("image/jpeg", response.body.contentType().toString())
             assertEquals("jpg", response.body.string())
         }
-        assertEquals(listOf("", BOOK), remote.listed)
+        assertEquals(listOf("", BOOK, "Another work", "Third work", BOOK), remote.listed)
         assertEquals(listOf(cover.relativePath), remote.opened)
         assertEquals(remote.opened, remote.closed)
     }
 
     @Test
+    fun discoveryFindsMarkedWorksAndKeepsUnmarkedSiblingsAndWholeBranches() {
+        val listed = mutableListOf<String>()
+        val tree = mapOf(
+            "" to listOf(folder("Author"), folder("No markers")),
+            "Author" to listOf(folder("Author/With cover"), folder("Author/With XML"), folder("Author/Unmarked")),
+            "Author/With cover" to listOf(file("Author/With cover/CoVeR.JpG"), folder("Author/With cover/Volume")),
+            "Author/With XML" to listOf(file("Author/With XML/COMICINFO.XML")),
+            "Author/Unmarked" to listOf(folder("Author/Unmarked/Chapter")),
+            "Author/Unmarked/Chapter" to listOf(file("Author/Unmarked/Chapter/1.jpg")),
+            "No markers" to listOf(folder("No markers/Work")),
+            "No markers/Work" to listOf(file("No markers/Work/1.jpg")),
+        )
+        val mangas = discover(tree, listed)
+        assertEquals(
+            setOf("Author/With cover", "Author/With XML", "Author/Unmarked", "No markers"),
+            mangas.map { PathCodec.mangaPath(it.url) }.toSet(),
+        )
+        assertTrue(mangas.none { it.initialized })
+        mangas.forEach { assertEquals(PathCodec.coverLookupUrl(PathCodec.mangaPath(it.url)), it.thumbnail_url) }
+        assertEquals(tree.keys, listed.toSet())
+        assertEquals(listed.toSet().size, listed.size)
+    }
+
+    @Test
+    fun discoveryFindsWorkBelowGroupAndAuthor() {
+        val tree = mapOf(
+            "" to listOf(folder("Group")),
+            "Group" to listOf(folder("Group/Author")),
+            "Group/Author" to listOf(folder("Group/Author/Work")),
+            "Group/Author/Work" to listOf(file("Group/Author/Work/ComicInfo.xml")),
+        )
+        assertEquals("Group/Author/Work", PathCodec.mangaPath(discover(tree).single().url))
+    }
+
+    @Test
+    fun configuredRootMarkersDoNotStopDiscoveryAndOthersIsUnchanged() {
+        val tree = mapOf(
+            "" to listOf(file("CoVeR.JPG"), file("ComicInfo.xml"), file("Loose.cbz"), folder("Author")),
+            "Author" to listOf(folder("Author/Work")),
+            "Author/Work" to listOf(file("Author/Work/cover.jpg")),
+        )
+        val mangas = discover(tree)
+        val work = mangas.single { !PathCodec.isRootFilesManga(it.url) }
+        val others = mangas.single { PathCodec.isRootFilesManga(it.url) }
+        assertEquals("Author/Work", PathCodec.mangaPath(work.url))
+        assertEquals("others", others.title)
+        assertTrue(others.initialized)
+        assertEquals(BundledCover.URL, others.thumbnail_url)
+        assertEquals(listOf("Loose.cbz"), RootFilesManga.archiveChapters(tree.getValue("")).map { it.chapterPath })
+    }
+
+    @Test
+    fun depthLimitDoesNotExpandAnUnmarkedTreeButProvidesFallbackInAnExpandedTree() {
+        val paths = (1..9).runningFold("") { path, depth -> listOf(path, "d$depth").filter { it.isNotEmpty() }.joinToString("/") }
+        val tree = paths.zipWithNext().associate { (parent, child) -> parent to listOf(folder(child)) }
+        val listed = mutableListOf<String>()
+        assertEquals(paths[1], PathCodec.mangaPath(discover(tree, listed).single().url))
+        assertEquals(paths.take(8), listed)
+
+        val marked = "${paths[1]}/Marked"
+        val expandedTree = tree + mapOf(
+            paths[1] to (tree.getValue(paths[1]) + folder(marked)),
+            marked to listOf(file("$marked/cover.jpg")),
+        )
+        listed.clear()
+        assertEquals(setOf(marked, paths[8]), discover(expandedTree, listed).map { PathCodec.mangaPath(it.url) }.toSet())
+        assertEquals(paths.take(8) + marked, listed)
+    }
+
+    @Test
+    fun inaccessibleChildDirectoriesAreSkippedWhenASeparateMarkerExpandsTheirParent() {
+        val blocked = "Author/Blocked"
+        val errors = listOf(
+            directoryAccessDenied(blocked, NtStatus.STATUS_ACCESS_DENIED.value),
+            SmbLibraryException.PathMissing(blocked),
+            SmbLibraryException.FileRemoved(blocked),
+        )
+        for (error in errors) {
+            val discovered = discoverMangaFolders { path ->
+                when (path) {
+                    "" -> listOf(folder("Author"))
+                    "Author" -> listOf(folder(blocked), folder("Author/Marked"))
+                    "Author/Marked" -> listOf(file("Author/Marked/cover.jpg"))
+                    blocked -> throw error
+                    else -> error("Unexpected directory: $path")
+                }
+            }
+            assertEquals(listOf("Author/Marked"), discovered.map { it.relativePath })
+        }
+    }
+
+    @Test
+    fun deniedTopLevelDirectoryRemainsVisibleAsAManga() {
+        val blocked = "Blocked"
+        val discovered = discoverMangaFolders { path ->
+            when (path) {
+                "" -> listOf(folder(blocked), folder("Marked"))
+                "Marked" -> listOf(file("Marked/cover.jpg"))
+                blocked -> throw directoryAccessDenied(blocked, NtStatus.STATUS_ACCESS_DENIED.value)
+                else -> error("Unexpected directory: $path")
+            }
+        }
+        assertEquals(listOf(blocked, "Marked"), discovered.map { it.relativePath })
+    }
+
+    @Test
+    fun deniedChapterDoesNotSplitAnUnmarkedSeries() {
+        val blocked = "Series/Chapter 2"
+        val discovered = discoverMangaFolders { path ->
+            when (path) {
+                "" -> listOf(folder("Series"))
+                "Series" -> listOf(folder("Series/Chapter 1"), folder(blocked))
+                "Series/Chapter 1" -> listOf(file("Series/Chapter 1/001.jpg"))
+                blocked -> throw directoryAccessDenied(blocked, NtStatus.STATUS_ACCESS_DENIED.value)
+                else -> error("Unexpected directory: $path")
+            }
+        }
+        assertEquals(listOf("Series"), discovered.map { it.relativePath })
+    }
+
+    @Test
+    fun sessionExpiredStatusTranslatedAsAccessDeniedStillAbortsDiscovery() {
+        val expired = directoryAccessDenied("Interrupted", 0xC000035CL) // STATUS_NETWORK_SESSION_EXPIRED
+        val exception = assertThrows(SmbLibraryException.AccessDenied::class.java) {
+            discoverMangaFolders { path ->
+                when (path) {
+                    "" -> listOf(folder("Marked"), folder("Interrupted"))
+                    "Marked" -> listOf(file("Marked/cover.jpg"))
+                    "Interrupted" -> throw expired
+                    else -> error("Unexpected directory: $path")
+                }
+            }
+        }
+        assertSame(expired, exception)
+    }
+
+    @Test
+    fun directoryTimeoutAbortsDiscoveryInsteadOfReturningAPartialList() {
+        val timeout = SmbLibraryException.Timeout(SocketTimeoutException())
+        val failure = assertThrows(SmbLibraryException.Timeout::class.java) {
+            discoverMangaFolders { path ->
+                when (path) {
+                    "" -> listOf(folder("Marked"), folder("Interrupted"))
+                    "Marked" -> listOf(file("Marked/cover.jpg"))
+                    "Interrupted" -> throw timeout
+                    else -> error("Unexpected directory: $path")
+                }
+            }
+        }
+        assertSame(timeout, failure)
+    }
+
+    @Test
+    fun expandedParentsWithDirectImagesOrArchivesKeepTheirLegacyWorkAndChapterPaths() {
+        val legacyWorkUrl = "https://smb.library.local/manga?path=Author"
+        val direct = file("Author/001.jpg").copy(size = 16, lastModifiedMillis = 60)
+        val children = listOf(folder("Author/Work").copy(lastModifiedMillis = 22), direct)
+        val tree = mapOf(
+            "" to listOf(folder("Author"), folder("Archive author")),
+            "Author" to children,
+            "Author/Work" to listOf(file("Author/Work/cover.jpg")),
+            "Archive author" to listOf(folder("Archive author/Work"), file("Archive author/Loose.CBZ")),
+            "Archive author/Work" to listOf(file("Archive author/Work/ComicInfo.xml")),
+        )
+        val mangas = discover(tree)
+        assertEquals(
+            setOf("Author", "Author/Work", "Archive author", "Archive author/Work"),
+            mangas.map { PathCodec.mangaPath(it.url) }.toSet(),
+        )
+        val parent = PathCodec.mangaPath(mangas.single { it.url == legacyWorkUrl }.url)
+        val rootUrl = "https://smb.library.local/chapter?manga=Author&type=root&path=&size=16&mtime=60"
+        assertEquals(rootUrl, PathCodec.chapterUrl(rootImageChapter(parent, tree.getValue(parent))!!))
+        val childUrl = "https://smb.library.local/chapter?manga=Author&type=dir&path=Author%2FWork&size=0&mtime=22"
+        val folder = children.single { it.isDirectory }
+        val child = ChapterDescriptor(parent, ChapterType.ImageDirectory, folder.relativePath, folder.name, folder.size, folder.lastModifiedMillis)
+        val childPages = imagePageDescriptors(child, tree.getValue(child.chapterPath))
+        assertEquals("Author/Work/cover.jpg", childPages.single().pagePath)
+        assertEquals(childUrl, PathCodec.chapterUrl(child))
+    }
+
+    @Test
     fun othersListingIsInitializedAndDetailsStayUnchanged() {
         val remote = Directory(emptyList(), roots = listOf(RemoteEntry("Loose.cbz", "Loose.cbz", false, 1, 1)))
-        val others = listMangaFolders(MangaSort.DEFAULT, remote::list, ::TestManga).single()
+        val others = discoverMangaFolders(remote::list).toMangaList(MangaSort.DEFAULT, ::TestManga).single()
         assertTrue(others.initialized)
         assertEquals("others", others.title)
         assertEquals(PathCodec.rootFilesMangaUrl(), others.url)
@@ -435,9 +616,20 @@ class MangaDirectoryTest {
         }
     }
 
-    private fun manga(): SManga = listMangaFolders(MangaSort.DEFAULT, { listOf(folder(BOOK)) }, ::TestManga).single()
+    private fun discover(tree: Map<String, List<RemoteEntry>>, listed: MutableList<String> = mutableListOf()): List<SManga> =
+        discoverMangaFolders { path ->
+            listed += path
+            tree.getValue(path)
+        }.toMangaList(MangaSort.DEFAULT, ::TestManga)
 
-    private fun folder(name: String) = RemoteEntry(name, name, true, 0, 0)
+    private fun manga(): SManga = discover(mapOf("" to listOf(folder(BOOK)), BOOK to emptyList())).single()
+
+    private fun folder(path: String) = RemoteEntry(path, path.substringAfterLast('/'), true, 0, 0)
+
+    private fun file(path: String) = RemoteEntry(path, path.substringAfterLast('/'), false, 0, 0)
+
+    private fun directoryAccessDenied(path: String, status: Long) =
+        SmbLibraryException.AccessDenied(path, SMBApiException(status, SMB2MessageCommandCode.SMB2_QUERY_DIRECTORY, IOException()))
 
     private fun mangaWithMetadata() = manga().apply {
         title = "Book title"
@@ -476,6 +668,7 @@ class MangaDirectoryTest {
         fun list(path: String): List<RemoteEntry> {
             listed += path
             if (path.isEmpty()) return roots
+            if (path != BOOK && roots.any { it.relativePath == path }) return emptyList()
             assertEquals(BOOK, path)
             return files
         }
