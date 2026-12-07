@@ -259,6 +259,56 @@ class MangaDirectoryTest {
     }
 
     @Test
+    fun pngCoverAloneMarksTheWorkAndIsServedByLookupAndDetails() {
+        val parent = "Author"
+        val work = "$parent/$BOOK"
+        val cover = file("$work/Cover.PNG").copy(size = 3, lastModifiedMillis = 123)
+        val tree = mapOf("" to listOf(folder(parent)), parent to listOf(folder(work)), work to listOf(cover))
+        val manga = discover(tree).single()
+        assertEquals(work, PathCodec.mangaPath(manga.url))
+        assertFalse(manga.initialized)
+        val lookup = manga.thumbnail_url!!
+        val opened = mutableListOf<String>()
+        val open: (String) -> RemoteFileHandle = { path ->
+            opened += path
+            val image = "png".byteInputStream()
+            RemoteFileHandle(path, image, listOf(image))
+        }
+        resolveDirectoryCover(lookup, tree::getValue, open) { error("Expected a real cover") }.use {
+            assertEquals("image/png", it.body.contentType().toString())
+            assertEquals("png", it.body.string())
+        }
+        assertEquals(listOf(cover.relativePath), opened)
+
+        manga.refreshDirectoryDetails(tree::getValue, translateError) { error("Detail refresh should not open the cover") }
+        val page = PathCodec.page(manga.thumbnail_url!!)
+        assertEquals(cover.relativePath, page.pagePath)
+        assertEquals(cover.size, page.size)
+        assertEquals(cover.lastModifiedMillis, page.lastModifiedMillis)
+        assertNull(rootImageChapter(work, tree.getValue(work)))
+    }
+
+    @Test
+    fun coverPriorityIsTheSameInLookupAndDetailsRegardlessOfListingOrder() {
+        val cases = listOf(
+            Triple(listOf(entry("cover.PNG"), entry("cover.jpg")), "cover.jpg", "image/jpeg"),
+            Triple(listOf(entry("cover.gif"), entry("cover.webp")), "cover.webp", "image/webp"),
+        )
+        for ((covers, preferred, mimeType) in cases) {
+            for (listing in listOf(covers, covers.reversed())) {
+                val remote = Directory(listing, mapOf(preferred to "img"))
+                val manga = manga()
+                resolveDirectoryCover(manga.thumbnail_url!!, remote::list, remote::open) { error("Expected a real cover") }.use {
+                    assertEquals(mimeType, it.body.contentType().toString())
+                }
+                remote.refresh(manga)
+                assertEquals(entry(preferred).relativePath, PathCodec.page(manga.thumbnail_url!!).pagePath)
+                assertEquals(listOf(entry(preferred).relativePath), remote.opened)
+            }
+        }
+    }
+
+    @Test
     fun detailsReadCoverAndComicInfoFromOneCaseInsensitiveListing() {
         val cover = entry("Cover.JPG")
         val xml = entry("COMICINFO.XML")
@@ -595,22 +645,39 @@ class MangaDirectoryTest {
     }
 
     @Test
+    fun rootChapterFiltersEveryCoverFormatWithoutChangingItsLegacyUrl() {
+        val png = entry("cover.PNG", 25, 500)
+        val gif = entry("cover.gif", 8, 400)
+        val page = entry("001.png", 10, 200)
+        val ordinaryImage = entry("cover.final.webp", 4, 300)
+        val files = listOf(png, gif, page, ordinaryImage)
+        val chapter = rootImageChapter(BOOK, files)!!
+        val legacyUrl = "https://smb.library.local/chapter?manga=Works+%26+Art&type=root&path=&size=47&mtime=500"
+        assertEquals(legacyUrl, PathCodec.chapterUrl(chapter))
+        assertEquals(listOf(page.relativePath, ordinaryImage.relativePath), imagePageDescriptors(chapter, files).map { it.pagePath })
+        assertNull(rootImageChapter(BOOK, listOf(png, gif)))
+    }
+
+    @Test
     fun chapterDirectoryAndArchiveCoverRemainReadable() {
         val folder = "$BOOK/Chapter 1"
         val dirChapter = ChapterDescriptor(BOOK, ChapterType.ImageDirectory, folder, "Chapter 1", 0, 0)
-        val page = RemoteEntry("$folder/cover.jpg", "cover.jpg", false, 1, 1)
-        assertEquals(listOf(page.relativePath), imagePageDescriptors(dirChapter, listOf(page)).map { it.pagePath })
+        val covers = listOf("cover.jpg", "cover.png")
+        val pages = covers.map { file("$folder/$it") }
+        assertEquals(pages.map { it.relativePath }, imagePageDescriptors(dirChapter, pages).map { it.pagePath })
 
         val tempDir = Files.createTempDirectory("smb-cover-test").toFile()
         val zip = tempDir.resolve("chapter.cbz")
         try {
             ZipOutputStream(zip.outputStream()).use {
-                it.putNextEntry(ZipEntry("cover.jpg"))
-                it.write(1)
-                it.closeEntry()
+                for (cover in covers) {
+                    it.putNextEntry(ZipEntry(cover))
+                    it.write(1)
+                    it.closeEntry()
+                }
             }
             val cache = ArchiveCache(SmbRepository(), { Long.MAX_VALUE })
-            assertEquals(listOf("cover.jpg"), cache.listImageEntries(zip, "$BOOK/Chapter 2.cbz").map { it.name })
+            assertEquals(covers, cache.listImageEntries(zip, "$BOOK/Chapter 2.cbz").map { it.name })
         } finally {
             tempDir.deleteRecursively()
         }

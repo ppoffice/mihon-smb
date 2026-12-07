@@ -21,7 +21,7 @@ RAR/CBR, PDF, EPUB, 7z, nested archives, metadata scraping and cover generation 
 
 ## Mapping Rules
 
-- Discovery starts below the configured SMB root and stops at a direct `cover.jpg` or `ComicInfo.xml` file (case-insensitive). At depth 8, folders are treated as unmarked without listing them; unmarked branches without discovered works remain grouped into one manga, even if they have no readable chapters.
+- Discovery starts below the configured SMB root and stops at a direct cover image or `ComicInfo.xml` file (case-insensitive). At depth 8, folders are treated as unmarked without listing them; unmarked branches without discovered works remain grouped into one manga, even if they have no readable chapters.
 - Inaccessible or missing subfolders are skipped when their parent is expanded. An inaccessible top-level folder still appears as a manga.
 - An expanded folder with its own readable images or ZIP/CBZ stays in the list with its original chapters. If a series folder is unmarked but its chapter folders have cover or XML markers, those chapters can appear as individual manga.
 - Loose `.zip`, `.cbz`, and `.pdf` files in the SMB root are grouped into a virtual manga named `others`; its modification time is the newest matching file.
@@ -29,12 +29,12 @@ RAR/CBR, PDF, EPUB, 7z, nested archives, metadata scraping and cover generation 
 - Direct image subfolders under a manga folder become chapters.
 - `.zip` and `.cbz` files directly under a manga folder become chapters.
 - Root-level ZIP/CBZ files become chapters inside `others`. Root-level PDFs affect the virtual manga timestamp but remain hidden until PDF rendering is implemented.
-- Images directly under a manga folder become one virtual chapter named `本卷`.
+- Images directly under a manga folder become one virtual chapter named `本卷`, excluding all cover files. Those files still contribute to the legacy chapter URL's size and modification time. Cover filenames in chapter subfolders and archives remain readable pages.
 - Non-image files and unsupported archive formats are ignored.
 
 ## Covers
 
-The browse list uses directory listings only; it does not open covers, XML, or archives. A thumbnail request loads the manga's direct `cover.jpg` on demand or returns the bundled placeholder. Details read the direct `ComicInfo.xml` and version the cover URL using its size and modification time.
+The browse list uses directory listings only; it does not open covers, XML, or archives. A thumbnail request loads a direct file named `cover` with a supported image extension (case-insensitive), or returns the bundled placeholder. When several covers exist, JPG takes precedence over JPEG, PNG, WebP, and GIF in that order; any other supported extensions follow alphabetically. Details read the direct `ComicInfo.xml` and version the selected cover URL using its size and modification time.
 
 ## Build
 

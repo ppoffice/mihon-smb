@@ -8,6 +8,7 @@ import okhttp3.Response
 import java.io.IOException
 
 private const val MAX_MANGA_DEPTH = 8
+private val COVER_EXTENSION_PRIORITY = listOf("jpg", "jpeg", "png", "webp", "gif")
 
 internal fun discoverMangaFolders(list: (String) -> List<RemoteEntry>): List<RemoteEntry> {
     val rootEntries = list("")
@@ -84,7 +85,7 @@ internal fun SManga.refreshDirectoryDetails(
 ) {
     val mangaPath = PathCodec.mangaPath(url)
     val entries = list(mangaPath)
-    val cover = entries.firstOrNull { it.isCoverFile() }?.coverDescriptor(mangaPath)
+    val cover = entries.selectCover()?.coverDescriptor(mangaPath)
     val baseTitle = title.takeIf { it.isNotBlank() } ?: mangaPath.substringAfterLast('/')
     try {
         val comicInfo = entries.firstOrNull { it.isComicInfoFile() }
@@ -123,7 +124,7 @@ internal fun resolveDirectoryCover(
     placeholder: () -> Response,
 ): Response {
     val mangaPath = PathCodec.mangaPath(url)
-    val cover = list(mangaPath).firstOrNull { it.isCoverFile() }?.coverDescriptor(mangaPath) ?: return placeholder()
+    val cover = list(mangaPath).selectCover()?.coverDescriptor(mangaPath) ?: return placeholder()
     val handle = ifPresent { openFile(cover.pagePath) } ?: return placeholder()
     return PageResponseFactory.fromRemoteFile(url, cover, handle)
 }
@@ -157,9 +158,18 @@ private fun RemoteEntry.coverDescriptor(mangaPath: String) = PageDescriptor(
     lastModifiedMillis = lastModifiedMillis,
 )
 
-private fun String.isCoverName() = equals("cover.jpg", ignoreCase = true)
+private fun String.isCoverName() = substringBeforeLast('.').equals("cover", ignoreCase = true) && ContentDetector.isSupportedImage(this)
 
 private fun RemoteEntry.isCoverFile() = !isDirectory && name.isCoverName()
+
+private fun List<RemoteEntry>.selectCover(): RemoteEntry? = asSequence()
+    .filter { it.isCoverFile() }
+    .minWithOrNull(
+        compareBy<RemoteEntry> {
+            COVER_EXTENSION_PRIORITY.indexOf(ContentDetector.extension(it.name)).takeIf { it >= 0 } ?: Int.MAX_VALUE
+        }.thenBy { ContentDetector.extension(it.name) }
+            .thenBy { it.name },
+    )
 
 private fun RemoteEntry.isComicInfoFile() = !isDirectory && name.equals("ComicInfo.xml", ignoreCase = true)
 
